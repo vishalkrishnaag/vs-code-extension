@@ -44,6 +44,7 @@ function corpusFiles() {
 const foldingCorpusFile = corpusFiles()[0];
 
 const suites = [
+  { name: "diagnostic file routing", args: [path.join(HERE, "diagnostics.test.js")] },
   { name: "runtime launch", args: [path.join(HERE, "runtime.test.js")] },
   { name: "debug session against a real felidae --debug (needs build/java/felidae.jar)", args: [path.join(HERE, "debug.test.js")] },
   { name: "providers (rename/references/highlight)", args: [path.join(HERE, "providers.test.js")] },

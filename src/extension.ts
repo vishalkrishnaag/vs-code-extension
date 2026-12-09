@@ -2259,7 +2259,7 @@ function cacheCheckSymbols(document: vscode.TextDocument, symbols: FelidaeCheckS
 
 const activeCheckProcesses = new Map<string, childProcess.ChildProcess>();
 
-function runtimeCheckDiagnostics(document: vscode.TextDocument): Promise<vscode.Diagnostic[]> {
+function runtimeCheckDiagnostics(document: vscode.TextDocument): Promise<vscode.Diagnostic[] | undefined> {
   return new Promise((resolve) => {
     if (document.uri.scheme !== "file") {
       resolve([]);
@@ -2278,6 +2278,7 @@ function runtimeCheckDiagnostics(document: vscode.TextDocument): Promise<vscode.
     }
     const key = document.uri.toString();
     activeCheckProcesses.get(key)?.kill();
+    const version = document.version;
     const startedAt = Date.now();
     const { command, args: checkArgs } = compilerCommandLine(compilerPath, ["--check-json", "--stdin", document.uri.fsPath]);
     log("debug", "check: " + command + " " + checkArgs.join(" "));
@@ -2286,7 +2287,12 @@ function runtimeCheckDiagnostics(document: vscode.TextDocument): Promise<vscode.
       checkArgs,
       { cwd: path.dirname(document.uri.fsPath), windowsHide: true, timeout: 15000 },
       (error, stdout, stderr) => {
-        if (activeCheckProcesses.get(key) === check) activeCheckProcesses.delete(key);
+        const current = activeCheckProcesses.get(key) === check;
+        if (current) activeCheckProcesses.delete(key);
+        if (!current || document.isClosed || document.version !== version) {
+          resolve(undefined);
+          return;
+        }
         log(error ? "warn" : "debug", "check finished in " + (Date.now() - startedAt) + " ms for " + path.basename(document.uri.fsPath) +
           (error ? " (" + (error.killed ? "superseded or timed out" : "exit " + error.code) + ")" : "") +
           (stderr.trim() ? "\n" + stderr.trim() : ""));
@@ -2331,11 +2337,13 @@ function diagnosticPositionInMessage(message: string, documentPath: string): { l
 // One entry per distinct problem, all tagged with the same source, so the
 // Problems panel total equals the issues actually in the file even when the
 // parser and the analyzer both report the same thing.
+const diagnosticFiles = new WeakMap<vscode.Diagnostic, vscode.Uri>();
+
 function dedupeDiagnostics(list: readonly vscode.Diagnostic[]): vscode.Diagnostic[] {
   const seen = new Set<string>();
   const unique: vscode.Diagnostic[] = [];
   for (const item of list) {
-    const key = [item.range.start.line, item.range.start.character, item.range.end.line, item.range.end.character, item.severity, item.message].join("|");
+    const key = [diagnosticFiles.get(item)?.toString(), item.range.start.line, item.range.start.character, item.range.end.line, item.range.end.character, item.severity, item.message].join("|");
     if (seen.has(key)) continue;
     seen.add(key);
     item.source ??= "felidae";
@@ -2353,7 +2361,9 @@ function parseRuntimeCheckResult(
 
   try {
     const payload = JSON.parse(text) as {
+      path?: string;
       diagnostics?: Array<{
+        path?: string;
         severity?: string;
         start?: { line?: number; column?: number };
         end?: { line?: number; column?: number };
@@ -2366,11 +2376,13 @@ function parseRuntimeCheckResult(
     const diagnostics = payload.diagnostics
       .filter((item) => typeof item.message === "string" && item.message.trim().length > 0)
       .map((item) => {
+        const file = item.path ?? payload.path ?? document.uri.fsPath;
+        const uri = vscode.Uri.file(path.resolve(path.dirname(document.uri.fsPath), file));
+        const local = uri.toString() === document.uri.toString();
         const sourceLine = Math.max(0, Number(item.start?.line ?? 1) - 1);
         const sourceColumn = Math.max(0, Number(item.start?.column ?? 1) - 1);
-        const boundedLine = Math.min(sourceLine, Math.max(0, document.lineCount - 1));
-        const lineText = document.lineAt(boundedLine).text;
-        const boundedColumn = Math.min(sourceColumn, lineText.length);
+        const boundedLine = local ? Math.min(sourceLine, Math.max(0, document.lineCount - 1)) : sourceLine;
+        const boundedColumn = local ? Math.min(sourceColumn, document.lineAt(boundedLine).text.length) : sourceColumn;
         const severity = item.severity === "error"
           ? vscode.DiagnosticSeverity.Error
           : item.severity === "info"
@@ -2380,13 +2392,13 @@ function parseRuntimeCheckResult(
               : vscode.DiagnosticSeverity.Warning;
         const endLine = Math.min(
           Math.max(0, Number(item.end?.line ?? item.start?.line ?? 1) - 1),
-          document.lineCount - 1
+          local ? document.lineCount - 1 : Number.MAX_SAFE_INTEGER
         );
-        const endText = document.lineAt(endLine).text;
+        const endLength = local ? document.lineAt(endLine).text.length : Number.MAX_SAFE_INTEGER;
         const rawEndColumn = Math.max(0, Number(item.end?.column ?? item.start?.column ?? 1) - 1);
         const endColumn = endLine === boundedLine
-          ? Math.min(Math.max(boundedColumn + 1, rawEndColumn), endText.length)
-          : Math.min(rawEndColumn, endText.length);
+          ? Math.min(Math.max(boundedColumn + 1, rawEndColumn), endLength)
+          : Math.min(rawEndColumn, endLength);
         const diagnostic = new vscode.Diagnostic(
           new vscode.Range(
             new vscode.Position(boundedLine, boundedColumn),
@@ -2395,6 +2407,7 @@ function parseRuntimeCheckResult(
           item.message ?? "Felidae AST diagnostic",
           severity
         );
+        diagnosticFiles.set(diagnostic, uri);
         // The parser says where the `end` of a conditional belongs; the quick fix inserts it there.
         if (conditionalEndInsertion(diagnostic.message)) diagnostic.code = "missing-conditional-end";
         return diagnostic;
@@ -2700,6 +2713,30 @@ export function activate(context: vscode.ExtensionContext): void {
   log("info", "Felidae extension " + extensionVersion + " activated (" + process.platform + ", VS Code " + vscode.version + ")");
 
   const diagnostics = vscode.languages.createDiagnosticCollection("felidae");
+  // Retain each entry file's contribution: two programs can report the same imported file.
+  const diagnosticReports = new Map<string, Map<string, { uri: vscode.Uri; items: vscode.Diagnostic[] }>>();
+  const publishDiagnostics = (owner: vscode.Uri, items: vscode.Diagnostic[]): void => {
+    const key = owner.toString();
+    const touched = new Map<string, vscode.Uri>();
+    for (const [file, group] of diagnosticReports.get(key) ?? []) touched.set(file, group.uri);
+    const groups = new Map<string, { uri: vscode.Uri; items: vscode.Diagnostic[] }>();
+    for (const item of items) {
+      const uri = diagnosticFiles.get(item) ?? owner;
+      const file = uri.toString();
+      const group = groups.get(file) ?? { uri, items: [] };
+      group.items.push(item);
+      groups.set(file, group);
+      touched.set(file, uri);
+    }
+    if (groups.size) diagnosticReports.set(key, groups);
+    else diagnosticReports.delete(key);
+    for (const [file, uri] of touched) {
+      const combined: vscode.Diagnostic[] = [];
+      for (const report of diagnosticReports.values()) combined.push(...(report.get(file)?.items ?? []));
+      if (combined.length) diagnostics.set(uri, dedupeDiagnostics(combined));
+      else diagnostics.delete(uri);
+    }
+  };
 
   const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const DIAGNOSTICS_DEBOUNCE_MS = 350;
@@ -2741,7 +2778,7 @@ export function activate(context: vscode.ExtensionContext): void {
     publishUnused(document);
     const mode = checkMode(document);
     if (mode === "off") {
-      diagnostics.delete(document.uri);
+      publishDiagnostics(document.uri, []);
       return;
     }
     if (fromEdit && mode !== "onType") return;
@@ -2752,12 +2789,13 @@ export function activate(context: vscode.ExtensionContext): void {
     checkGeneration.set(key, generation);
     const version = document.version;
     void runtimeCheckDiagnostics(document).then((runtimeDiagnostics) => {
+      if (runtimeDiagnostics === undefined) return;
       if (document.isClosed || document.version !== version || checkGeneration.get(key) !== generation) {
         lastCheckStamp.delete(key);
         return;
       }
       const published = dedupeDiagnostics(runtimeDiagnostics);
-      diagnostics.set(document.uri, published);
+      publishDiagnostics(document.uri, published);
       const count = (severity: vscode.DiagnosticSeverity) => published.filter((item) => item.severity === severity).length;
       log("info", path.basename(document.uri.fsPath) + ": " + count(vscode.DiagnosticSeverity.Error) + " error(s), " +
         count(vscode.DiagnosticSeverity.Warning) + " warning(s), " + count(vscode.DiagnosticSeverity.Information) + " info");
@@ -2782,9 +2820,11 @@ export function activate(context: vscode.ExtensionContext): void {
           progress.report({ message: path.basename(uri.fsPath) + " (" + (index + 1) + "/" + uris.length + ")", increment: 100 / uris.length });
           const document = await vscode.workspace.openTextDocument(uri);
           const key = uri.toString();
-          const published = dedupeDiagnostics(await runtimeCheckDiagnostics(document));
+          const runtimeDiagnostics = await runtimeCheckDiagnostics(document);
+          if (runtimeDiagnostics === undefined) continue;
+          const published = dedupeDiagnostics(runtimeDiagnostics);
           workspaceChecked.add(key);
-          diagnostics.set(uri, published);
+          publishDiagnostics(uri, published);
           lastCheckStamp.set(key, document.version + "|" + resolveCompilerPath(uri));
           totals.files++;
           totals.errors += published.filter((item) => item.severity === vscode.DiagnosticSeverity.Error).length;
@@ -2882,6 +2922,8 @@ export function activate(context: vscode.ExtensionContext): void {
   fxWatcher.onDidCreate(invalidateWorkspaceFiles);
   fxWatcher.onDidDelete(invalidateWorkspaceFiles);
   fxWatcher.onDidDelete((uri) => {
+    publishDiagnostics(uri, []);
+    for (const report of diagnosticReports.values()) report.delete(uri.toString());
     diagnostics.delete(uri);
     unusedDiagnostics.delete(uri);
     workspaceChecked.delete(uri.toString());
@@ -2933,6 +2975,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (picked) await vscode.commands.executeCommand(picked.command);
     }),
     vscode.commands.registerCommand("felidae.clearProblems", () => {
+      diagnosticReports.clear();
       diagnostics.clear();
       workspaceChecked.clear();
       lastCheckStamp.clear();
@@ -2955,7 +2998,7 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshMainContext();
     }),
     vscode.workspace.onDidCloseTextDocument((document) => {
-      if (!workspaceChecked.has(document.uri.toString())) diagnostics.delete(document.uri);
+      if (!workspaceChecked.has(document.uri.toString())) publishDiagnostics(document.uri, []);
       unusedDiagnostics.delete(document.uri);
       lastCheckStamp.delete(document.uri.toString());
       checkSymbolCache.delete(document.uri.toString());
